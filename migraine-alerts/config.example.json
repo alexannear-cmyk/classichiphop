@@ -1,0 +1,39 @@
+{
+  "_note": "Copy this file to config.json and fill in your details. Remove any '_note' / '_comment' keys.",
+
+  "location": {
+    "_comment": "Find your coordinates at https://www.latlong.net — enter your city name",
+    "name":      "Your City, ST",
+    "latitude":  40.7128,
+    "longitude": -74.0060
+  },
+
+  "confidence_threshold": 50,
+  "_comment_threshold": "Send an alert when precipitation probability reaches this % or higher (0-100). 50 is a solid default; lower it (e.g. 40) to get more lead time at the cost of more false positives.",
+
+  "alert_cooldown_hours": 4,
+  "_comment_cooldown": "Minimum hours between alerts. Prevents repeated notifications for the same rain event.",
+
+  "notification": {
+    "_comment": "Configure at least one channel below. You can use both simultaneously.",
+
+    "ntfy": {
+      "_comment": "RECOMMENDED. ntfy.sh is a free push notification service. Steps: (1) Install the ntfy app on her phone (iOS / Android). (2) In the app, subscribe to the topic name you put here. (3) Make the topic unique — anyone who knows it can subscribe, so don't use something guessable like 'alerts'.",
+      "topic": "marias-migraine-alerts-change-me-to-something-unique",
+      "_comment_token": "Optional: add a 'token' key if you set up auth on a self-hosted ntfy server or ntfy.sh reserved topics.",
+      "_comment_server": "Optional: add a 'server' key (e.g. 'https://ntfy.example.com') to use a self-hosted ntfy instance. Defaults to https://ntfy.sh"
+    },
+
+    "email": {
+      "_comment": "Remove this entire 'email' block if you only want push notifications.",
+      "_comment_gmail": "For Gmail: use an App Password (not your regular password). Generate one at myaccount.google.com > Security > 2-Step Verification > App passwords.",
+      "smtp_host":    "smtp.gmail.com",
+      "smtp_port":    587,
+      "ssl":          false,
+      "username":     "your-sending-account@gmail.com",
+      "password":     "your-gmail-app-password-here",
+      "from_address": "your-sending-account@gmail.com",
+      "to_address":   "wifes-phone-or-email@example.com"
+    }
+  }
+}
