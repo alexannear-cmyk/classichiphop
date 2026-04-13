@@ -28,6 +28,7 @@ from __future__ import annotations  # allows list[x] / X | Y hints on Py 3.7+
 
 import argparse
 import json
+import math
 import smtplib
 import sys
 import urllib.error
@@ -160,28 +161,37 @@ def _current_index(times: list[datetime], now: datetime) -> int | None:
     return None
 
 
-def check_transition(forecast: dict, config: dict) -> tuple[bool, dict]:
-    """
-    Analyse the forecast for a dry-to-wet transition within the alert window.
+def _local_now(forecast: dict) -> datetime:
+    """Return the current time expressed in the forecast location's timezone."""
+    utc_offset_s = forecast.get("utc_offset_seconds", 0)
+    local_tz     = timezone(timedelta(seconds=utc_offset_s))
+    return datetime.now(timezone.utc).astimezone(local_tz)
 
-    Window rules:
-      • Daytime  (before 19:00 local) → next 6 hours
-      • Evening  (19:00+ local)       → next 10 hours  (covers overnight)
+
+def _overnight_window_hours(now_local: datetime) -> int:
+    """Hours from now until 7:30 AM the following morning (always >= 1)."""
+    target = now_local.replace(hour=7, minute=30, second=0, microsecond=0)
+    if target <= now_local:
+        target += timedelta(days=1)
+    return max(1, math.ceil((target - now_local).total_seconds() / 3600))
+
+
+def check_transition(forecast: dict, window_hours: int, threshold: int) -> tuple[bool, dict]:
+    """
+    Analyse the forecast for a dry-to-wet transition within the given window.
 
     Returns (should_alert, details_dict).
     details_dict always contains at least 'status' for reporting purposes.
     """
     utc_offset_s = forecast.get("utc_offset_seconds", 0)
     local_tz     = timezone(timedelta(seconds=utc_offset_s))
+    now_local    = datetime.now(timezone.utc).astimezone(local_tz)
 
-    now_utc   = datetime.now(timezone.utc)
-    now_local = now_utc.astimezone(local_tz)
-
-    raw       = forecast["hourly"]
-    times     = _parse_times(raw["time"], local_tz)
-    probs     = raw["precipitation_probability"]
-    codes     = raw["weather_code"]
-    precip    = raw["precipitation"]
+    raw    = forecast["hourly"]
+    times  = _parse_times(raw["time"], local_tz)
+    probs  = raw["precipitation_probability"]
+    codes  = raw["weather_code"]
+    precip = raw["precipitation"]
 
     cur = _current_index(times, now_local)
     if cur is None:
@@ -192,11 +202,6 @@ def check_transition(forecast: dict, config: dict) -> tuple[bool, dict]:
     # If it's already raining, there is no transition to warn about
     if not is_dry(current_code):
         return False, {"status": "already_wet", "current_code": current_code}
-
-    # Choose look-ahead window
-    is_evening   = now_local.hour >= 19
-    window_hours = 10 if is_evening else 6
-    threshold    = config.get("confidence_threshold", 50)
 
     upcoming = []
     for offset in range(1, window_hours + 1):
@@ -214,12 +219,11 @@ def check_transition(forecast: dict, config: dict) -> tuple[bool, dict]:
     trigger = next((h for h in upcoming if h["prob"] >= threshold), None)
 
     details = {
-        "status":        "clear" if trigger is None else "transition",
-        "current_code":  current_code,
-        "is_evening":    is_evening,
-        "upcoming":      upcoming,
-        "trigger":       trigger,
-        "hours_until":   (
+        "status":       "clear" if trigger is None else "transition",
+        "current_code": current_code,
+        "upcoming":     upcoming,
+        "trigger":      trigger,
+        "hours_until":  (
             (trigger["time"] - now_local).total_seconds() / 3600
             if trigger else None
         ),
@@ -239,7 +243,7 @@ def build_message(details: dict, location_name: str) -> tuple[str, str]:
     cur_label = wmo_label(details["current_code"])
     t_str     = trigger["time"].strftime("%-I:%M %p")   # e.g. "2:00 PM"
 
-    if details["is_evening"]:
+    if details.get("is_overnight", False):
         timing = f"overnight around {t_str}"
     elif hours < 1.25:
         timing = "within the next hour"
@@ -356,8 +360,8 @@ def dispatch(cfg: dict, subject: str, body: str) -> bool:
 # Cooldown guard
 # ---------------------------------------------------------------------------
 
-def _cooldown_ok(state: dict, hours: float) -> bool:
-    last = state.get("last_alert_time")
+def _cooldown_ok(state: dict, hours: float, key: str = "last_alert_time") -> bool:
+    last = state.get(key)
     if not last:
         return True
     elapsed = datetime.now(timezone.utc) - datetime.fromisoformat(last)
@@ -411,7 +415,25 @@ def main() -> None:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    should_alert, details = check_transition(forecast, cfg)
+    # ── Determine check mode ─────────────────────────────────────────────────
+    # 9 PM – 10 PM: bedtime scan — lower threshold, looks ahead to 7:30 AM
+    # All other times: daytime scan — 6-hour window, standard threshold
+    now_local = _local_now(forecast)
+    if 21 <= now_local.hour < 22:
+        window_hours = _overnight_window_hours(now_local)
+        threshold    = cfg.get("overnight_confidence_threshold", 30)
+        cooldown_key = "last_bedtime_alert_time"
+        cooldown_h   = 12          # one bedtime alert per night is enough
+        is_overnight = True
+    else:
+        window_hours = 6
+        threshold    = cfg.get("confidence_threshold", 50)
+        cooldown_key = "last_alert_time"
+        cooldown_h   = cfg.get("alert_cooldown_hours", 4)
+        is_overnight = False
+
+    should_alert, details = check_transition(forecast, window_hours, threshold)
+    details["is_overnight"] = is_overnight
 
     # ── Status mode ──────────────────────────────────────────────────────────
     if args.status:
@@ -441,8 +463,8 @@ def main() -> None:
         return
 
     # ── Cooldown guard ───────────────────────────────────────────────────────
-    if not args.force and not _cooldown_ok(state, cooldown_h):
-        last_dt = datetime.fromisoformat(state["last_alert_time"])
+    if not args.force and not _cooldown_ok(state, cooldown_h, cooldown_key):
+        last_dt = datetime.fromisoformat(state[cooldown_key])
         next_ok = last_dt + timedelta(hours=cooldown_h)
         next_str = next_ok.strftime("%-I:%M %p %Z")
         print(
@@ -456,7 +478,7 @@ def main() -> None:
     print(f"ALERT: {subject}")
     ok = dispatch(cfg, subject, body)
     if ok:
-        state["last_alert_time"] = datetime.now(timezone.utc).isoformat()
+        state[cooldown_key] = datetime.now(timezone.utc).isoformat()
         save_state(state)
 
 
